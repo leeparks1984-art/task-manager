@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import Tesseract from 'tesseract.js';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import {
@@ -337,6 +338,123 @@ const compressImage = (file) => {
   });
 };
 
+const SEL_SIZE_PROFILES = {
+  long: {
+    id: 'long',
+    label: 'Long SEL',
+    hint: 'Top-left title • Right vertical 100-number',
+    descRegion: { x: 0.0, y: 0.0, w: 0.56, h: 0.45, rotateDeg: 0 },
+    numRegion: { x: 0.76, y: 0.0, w: 0.24, h: 0.65, rotateDeg: 90 }
+  },
+  short: {
+    id: 'short',
+    label: 'Short SEL',
+    hint: 'Top-left title • Right vertical 100-number',
+    descRegion: { x: 0.0, y: 0.0, w: 0.62, h: 0.46, rotateDeg: 0 },
+    numRegion: { x: 0.74, y: 0.0, w: 0.26, h: 0.65, rotateDeg: 90 }
+  },
+  xs_hb: {
+    id: 'xs_hb',
+    label: 'Extra Small (H&B)',
+    hint: 'Top-left title • Bottom-left horizontal 100-number',
+    descRegion: { x: 0.04, y: 0.0, w: 0.80, h: 0.35, rotateDeg: 0 },
+    numRegion: { x: 0.10, y: 0.58, w: 0.58, h: 0.30, rotateDeg: 0 }
+  }
+};
+
+const loadFileToImage = (file) => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = (err) => reject(err);
+      img.src = e.target.result;
+    };
+    reader.onerror = (err) => reject(err);
+    reader.readAsDataURL(file);
+  });
+};
+
+const cropAndEnhanceCanvas = (img, region) => {
+  const sx = Math.max(0, Math.floor(img.width * region.x));
+  const sy = Math.max(0, Math.floor(img.height * region.y));
+  const sw = Math.max(1, Math.min(img.width - sx, Math.floor(img.width * region.w)));
+  const sh = Math.max(1, Math.min(img.height - sy, Math.floor(img.height * region.h)));
+
+  const scale = Math.min(2.2, Math.max(1, 900 / Math.max(sw, sh)));
+  const scaledW = Math.round(sw * scale);
+  const scaledH = Math.round(sh * scale);
+
+  const canvas = document.createElement('canvas');
+  if (region.rotateDeg === 90) {
+    canvas.width = scaledH;
+    canvas.height = scaledW;
+  } else {
+    canvas.width = scaledW;
+    canvas.height = scaledH;
+  }
+
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  if (region.rotateDeg === 90) {
+    ctx.translate(canvas.width, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, scaledW, scaledH);
+  } else {
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, scaledW, scaledH);
+  }
+
+  // Grayscale + contrast boost for crisp thermal SEL print
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const data = imageData.data;
+  const contrast = 1.45;
+  const intercept = 128 * (1 - contrast);
+  for (let i = 0; i < data.length; i += 4) {
+    const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const boosted = Math.max(0, Math.min(255, gray * contrast + intercept));
+    data[i] = boosted;
+    data[i + 1] = boosted;
+    data[i + 2] = boosted;
+  }
+  ctx.putImageData(imageData, 0, 0);
+
+  return canvas.toDataURL('image/png');
+};
+
+const extractAsdaItemNumber = (rawText) => {
+  if (!rawText) return '';
+  // Normalize common OCR digit confusions while keeping brackets intact
+  const cleaned = rawText
+    .replace(/[Oo]/g, '0')
+    .replace(/[Il|]/g, '1')
+    .replace(/[Ss]/g, '5')
+    .replace(/\s+/g, '');
+
+  // Priority 1: Number directly after closing bracket e.g. (71)100534840 -> 100534840
+  const afterBracket = cleaned.match(/\)(100\d{5,8})/);
+  if (afterBracket && afterBracket[1]) return afterBracket[1];
+
+  // Priority 2: Any 8 to 11 digit number starting with 100
+  const directMatch = cleaned.match(/(100\d{5,8})/);
+  if (directMatch && directMatch[1]) return directMatch[1];
+
+  return '';
+};
+
+const cleanSelDescription = (rawText) => {
+  if (!rawText) return '';
+  const lines = rawText
+    .split(/
+?
+/)
+    .map((l) => l.replace(/[|_~`^*<>]+/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length >= 2 && !/^£?\d+(\.\d+)?$/.test(l));
+  return lines.slice(0, 2).join(' ').trim();
+};
+
 const sortTasksByPriorityAndDate = (taskList) => {
   return [...taskList].sort((a, b) => {
     const aHandover = a.progressStatus === 'incomplete' ? 1 : 0;
@@ -512,6 +630,15 @@ export default function App() {
   const [savedQrPassword, setSavedQrPassword] = useState('');
   const [revealPasswordQr, setRevealPasswordQr] = useState(false);
 
+  // SEL Ticket Scanner & Personal Picking List State
+  const [pickingListOpen, setPickingListOpen] = useState(false);
+  const [selSizeType, setSelSizeType] = useState('long');
+  const [pickingItems, setPickingItems] = useState([]);
+  const [isScanningSel, setIsScanningSel] = useState(false);
+  const [selScanStatus, setSelScanStatus] = useState('');
+  const [manualItemNumber, setManualItemNumber] = useState('');
+  const [manualItemDesc, setManualItemDesc] = useState('');
+
   const [toast, setToast] = useState({ show: false, title: '', message: '' });
 
   const showToast = (title, message) => {
@@ -539,6 +666,13 @@ export default function App() {
       setRevealPasswordQr(false);
     } catch (err) {
       console.error("Error loading QR:", err);
+    }
+    try {
+      const savedPick = localStorage.getItem(`taskflow_picking_list_${currentUser.id}`);
+      setPickingItems(savedPick ? JSON.parse(savedPick) : []);
+    } catch (err) {
+      console.error("Error loading picking list:", err);
+      setPickingItems([]);
     }
   }, [currentUser?.id]);
 
@@ -592,6 +726,116 @@ export default function App() {
     setQrPasswordInput('');
     localStorage.removeItem(`taskflow_terminal_qr_${currentUser.id}`);
     showToast("QR Codes Cleared", "Removed terminal login QR codes from this device.");
+  };
+
+  const savePickingList = (updatedList) => {
+    setPickingItems(updatedList);
+    if (currentUser) {
+      localStorage.setItem(`taskflow_picking_list_${currentUser.id}`, JSON.stringify(updatedList));
+    }
+  };
+
+  const handleScanSelTicket = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !currentUser) return;
+
+    setIsScanningSel(true);
+    setSelScanStatus('Processing ticket image...');
+    try {
+      const img = await loadFileToImage(file);
+      const profile = SEL_SIZE_PROFILES[selSizeType] || SEL_SIZE_PROFILES.long;
+
+      setSelScanStatus('Reading product description...');
+      const descDataUrl = cropAndEnhanceCanvas(img, profile.descRegion);
+      const descResult = await Tesseract.recognize(descDataUrl, 'eng');
+      let parsedDesc = cleanSelDescription(descResult?.data?.text || '');
+
+      setSelScanStatus('Reading 100-item number...');
+      const numDataUrl = cropAndEnhanceCanvas(img, profile.numRegion);
+      const numResult = await Tesseract.recognize(numDataUrl, 'eng');
+      let parsedNum = extractAsdaItemNumber(numResult?.data?.text || '');
+
+      // Fallback pass if the tight crop missed the 100-number due to camera angle
+      if (!parsedNum) {
+        setSelScanStatus('Double-checking item number...');
+        const fallbackRegion =
+          selSizeType === 'xs_hb'
+            ? { x: 0.0, y: 0.50, w: 0.85, h: 0.45, rotateDeg: 0 }
+            : { x: 0.65, y: 0.0, w: 0.35, h: 0.85, rotateDeg: 90 };
+        const fallbackUrl = cropAndEnhanceCanvas(img, fallbackRegion);
+        const fallbackResult = await Tesseract.recognize(fallbackUrl, 'eng');
+        parsedNum = extractAsdaItemNumber(fallbackResult?.data?.text || '');
+      }
+
+      if (parsedNum && parsedDesc) {
+        const newItem = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          itemNumber: parsedNum,
+          description: parsedDesc,
+          selSize: profile.label,
+          found: false,
+          addedAt: new Date().toISOString()
+        };
+        savePickingList([newItem, ...pickingItems]);
+        showToast("SEL Added to Picking List", `${parsedNum} — ${parsedDesc}`);
+      } else {
+        setManualItemNumber(parsedNum || '');
+        setManualItemDesc(parsedDesc || '');
+        showToast(
+          "Check Scanned Details",
+          parsedNum
+            ? "Item number found! Please check the description below and tap Add."
+            : "Could not clearly read the 100-number. Check or type it below and tap Add."
+        );
+      }
+    } catch (err) {
+      console.error("SEL OCR error:", err);
+      showToast("Scan Error", "Could not read that photo. Try holding closer with less glare or enter manually.");
+    } finally {
+      setIsScanningSel(false);
+      setSelScanStatus('');
+    }
+  };
+
+  const handleManualAddPickingItem = (e) => {
+    e.preventDefault();
+    const num = manualItemNumber.trim();
+    const desc = manualItemDesc.trim();
+    if (!num || !desc) {
+      showToast("Missing Details", "Please enter both an item number and product description.");
+      return;
+    }
+    const profile = SEL_SIZE_PROFILES[selSizeType] || SEL_SIZE_PROFILES.long;
+    const newItem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      itemNumber: num,
+      description: desc,
+      selSize: profile.label,
+      found: false,
+      addedAt: new Date().toISOString()
+    };
+    savePickingList([newItem, ...pickingItems]);
+    setManualItemNumber('');
+    setManualItemDesc('');
+    showToast("Added to Picking List", `${num} — ${desc}`);
+  };
+
+  const handleTogglePickingItemFound = (itemId) => {
+    const updated = pickingItems.map((item) =>
+      item.id === itemId ? { ...item, found: !item.found } : item
+    );
+    savePickingList(updated);
+  };
+
+  const handleDeletePickingItem = (itemId) => {
+    const updated = pickingItems.filter((item) => item.id !== itemId);
+    savePickingList(updated);
+  };
+
+  const handleClearAllPickingItems = () => {
+    savePickingList([]);
+    showToast("Picking List Cleared", "All items have been wiped from your picking list.");
   };
 
   const handleSelectPreset = (presetId) => {
@@ -5228,6 +5472,227 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* ================= SEL TICKET SCANNER & PERSONAL PICKING LIST ================= */}
+        <section className="bg-white rounded-2xl border-2 border-emerald-200 shadow-xs overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setPickingListOpen(!pickingListOpen)}
+            className="w-full p-4 sm:p-5 bg-emerald-50/70 hover:bg-emerald-100/60 flex items-center justify-between text-left transition-all">
+            <div className="flex items-center space-x-3 min-w-0">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                <ClipboardList className="w-5 h-5"/>
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-bold text-slate-900 text-sm sm:text-base truncate">
+                  {currentUser.name}'s SEL Scanner & Picking List
+                </h2>
+                <p className="text-xs text-emerald-800">
+                  Scan Long, Short, or H&amp;B Extra Small SELs • Tap any item for its Zebra QR code
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center space-x-2 shrink-0">
+              <span className="px-2.5 py-1 rounded-full bg-emerald-200 text-emerald-900 font-bold text-xs">
+                {pickingItems.filter((i) => i.found).length}/{pickingItems.length}
+              </span>
+              {pickingListOpen ? <ChevronUp className="w-5 h-5 text-emerald-800"/> : <ChevronDown className="w-5 h-5 text-emerald-800"/>}
+            </div>
+          </button>
+
+          {pickingListOpen && (
+            <div className="p-4 sm:p-6 space-y-5 bg-white border-t border-emerald-100">
+              {/* Step 1: Select SEL Ticket Size */}
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-600 uppercase">
+                  1. Select SEL Ticket Size
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {Object.values(SEL_SIZE_PROFILES).map((profile) => {
+                    const active = selSizeType === profile.id;
+                    return (
+                      <button
+                        key={profile.id}
+                        type="button"
+                        onClick={() => setSelSizeType(profile.id)}
+                        className={`p-3 rounded-xl border text-left transition-all ${
+                          active
+                            ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}>
+                        <span className="block font-bold text-xs">{profile.label}</span>
+                        <span className={`block text-[10px] mt-0.5 ${active ? 'text-slate-300' : 'text-slate-500'}`}>
+                          {profile.hint}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2: Scan Ticket with Camera */}
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-600 uppercase">
+                  2. Scan Ticket ({SEL_SIZE_PROFILES[selSizeType]?.label})
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label
+                    className={`flex items-center justify-center space-x-2 py-3 px-4 rounded-xl border-2 border-dashed font-bold text-xs cursor-pointer transition-all ${
+                      isScanningSel
+                        ? 'bg-slate-100 border-slate-300 text-slate-400 pointer-events-none'
+                        : 'bg-indigo-600 hover:bg-indigo-700 border-indigo-600 text-white shadow-sm'
+                    }`}>
+                    <Camera className="w-4 h-4 shrink-0"/>
+                    <span>{isScanningSel ? selScanStatus || 'Scanning...' : 'Scan SEL with Camera'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      disabled={isScanningSel}
+                      onChange={handleScanSelTicket}
+                      className="hidden"
+                    />
+                  </label>
+
+                  <label
+                    className={`flex items-center justify-center space-x-2 py-3 px-4 rounded-xl border-2 border-dashed font-bold text-xs cursor-pointer transition-all ${
+                      isScanningSel
+                        ? 'bg-slate-100 border-slate-300 text-slate-400 pointer-events-none'
+                        : 'bg-slate-50 hover:bg-slate-100 border-slate-300 text-slate-700'
+                    }`}>
+                    <Plus className="w-4 h-4 shrink-0"/>
+                    <span>Upload SEL Photo</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={isScanningSel}
+                      onChange={handleScanSelTicket}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Tip: Fill the frame with the white SEL ticket so the top-left description and the 100-item number are clear.
+                </p>
+              </div>
+
+              {/* Quick Manual / Confirm Fallback */}
+              <form onSubmit={handleManualAddPickingItem} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <span className="block text-[11px] font-bold uppercase text-slate-500">
+                  Quick Add / Edit Scanned Item
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input
+                    type="text"
+                    value={manualItemNumber}
+                    onChange={(e) => setManualItemNumber(e.target.value)}
+                    placeholder="Item No (e.g. 100534840)"
+                    className="sm:col-span-4 px-3 py-2 rounded-xl border border-rose-200 bg-white text-xs font-mono font-bold text-rose-800 placeholder:text-slate-400"
+                  />
+                  <input
+                    type="text"
+                    value={manualItemDesc}
+                    onChange={(e) => setManualItemDesc(e.target.value)}
+                    placeholder="Product Description"
+                    className="sm:col-span-6 px-3 py-2 rounded-xl border border-emerald-200 bg-white text-xs font-semibold text-emerald-900 placeholder:text-slate-400"
+                  />
+                  <button
+                    type="submit"
+                    className="sm:col-span-2 py-2 px-3 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs">
+                    Add
+                  </button>
+                </div>
+              </form>
+
+              {/* Step 3: Picking List */}
+              <div className="space-y-3 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-sm">
+                      My Picking List ({pickingItems.length} {pickingItems.length === 1 ? 'Item' : 'Items'})
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Tap the <span className="text-rose-700 font-bold">Red Item Number</span> or{' '}
+                      <span className="text-emerald-700 font-bold">Green Product Description</span> to show its QR code
+                    </p>
+                  </div>
+                  {pickingItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearAllPickingItems}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center space-x-1.5 shadow-xs">
+                      <Trash2 className="w-3.5 h-3.5"/>
+                      <span>Clear All</span>
+                    </button>
+                  )}
+                </div>
+
+                {pickingItems.length === 0 ? (
+                  <div className="text-center py-8 bg-slate-50 rounded-2xl border border-dashed border-slate-200">
+                    <QrCode className="w-8 h-8 text-slate-400 mx-auto mb-2"/>
+                    <p className="text-xs font-semibold text-slate-600">Your picking list is empty.</p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">Scan a SEL ticket above to start building your pick walk.</p>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {pickingItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className={`p-3 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
+                          item.found
+                            ? 'bg-slate-100/80 border-slate-200 opacity-65'
+                            : 'bg-white border-slate-200 shadow-2xs'
+                        }`}>
+                        <div className="flex items-center space-x-3 min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(item.found)}
+                            onChange={() => handleTogglePickingItemFound(item.id)}
+                            aria-label={`Mark ${item.description} as found`}
+                            className="w-5 h-5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0"
+                          />
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLightboxTitle(`${item.description} (${item.itemNumber})`);
+                              setLightboxImage(buildQrCodeUrl(item.itemNumber));
+                            }}
+                            className="flex flex-wrap items-center gap-2 text-left min-w-0 flex-1 group">
+                            <span
+                              className={`px-2.5 py-1 rounded-lg bg-rose-100 text-rose-800 border border-rose-300 font-mono font-bold text-xs shrink-0 group-hover:bg-rose-200 ${
+                                item.found ? 'line-through' : ''
+                              }`}>
+                              {item.itemNumber}
+                            </span>
+                            <span
+                              className={`px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-xs break-words group-hover:bg-emerald-200 ${
+                                item.found ? 'line-through' : ''
+                              }`}>
+                              {item.description}
+                            </span>
+                            <span className="inline-flex items-center space-x-1 text-[10px] font-semibold text-slate-400 group-hover:text-indigo-600">
+                              <QrCode className="w-3.5 h-3.5"/>
+                              <span className="hidden sm:inline">QR</span>
+                            </span>
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePickingItem(item.id)}
+                          className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 shrink-0"
+                          title="Remove item">
+                          <Trash2 className="w-4 h-4"/>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
 
         {/* ================= MOBILE-OPTIMISED TERMINAL LOGIN QR CODES (ZERO SIDEWAYS SCROLL) ================= */}
         <section className="bg-white rounded-2xl p-4 sm:p-6 border border-slate-200 shadow-xs space-y-5 overflow-hidden">
