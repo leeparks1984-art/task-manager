@@ -447,9 +447,7 @@ const extractAsdaItemNumber = (rawText) => {
 const cleanSelDescription = (rawText) => {
   if (!rawText) return '';
   const lines = rawText
-    .split(/
-?
-/)
+    .split(/\r?\n/)
     .map((l) => l.replace(/[|_~`^*<>]+/g, ' ').replace(/\s+/g, ' ').trim())
     .filter((l) => l.length >= 2 && !/^£?\d+(\.\d+)?$/.test(l));
   return lines.slice(0, 2).join(' ').trim();
